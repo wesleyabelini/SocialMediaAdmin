@@ -2,8 +2,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System.Text.Json;
 using Serilog;
+using SocialMediaAdmin;
+using System.Text.Json;
 
 using IHost host = Host.CreateDefaultBuilder(args)
     .UseWindowsService(options =>
@@ -23,7 +24,7 @@ using IHost host = Host.CreateDefaultBuilder(args)
             : Path.Combine(AppContext.BaseDirectory, logPath, "log-.txt");
 
         loggerConfiguration
-            .MinimumLevel.Debug()
+            .MinimumLevel.Information()
             .WriteTo.Console()
             .WriteTo.File(logFullPath,
                 rollingInterval: RollingInterval.Day,
@@ -43,29 +44,44 @@ using IHost host = Host.CreateDefaultBuilder(args)
 
         services.AddHttpClient("InstagramAPI");
 
-        services.AddHostedService<InstagramWorker>();
+        services.AddHostedService<SocialMediaWorker>();
     })
     .Build();
 
 await host.RunAsync();
 
-public class InstagramWorker : BackgroundService
+public class SocialMediaWorker : BackgroundService
 {
-    private readonly ILogger<InstagramWorker> _logger;
+    private readonly IHostApplicationLifetime _hostLifetime;
+
+    private readonly ILogger<SocialMediaWorker> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IConfiguration _configuration;
+
     private readonly IConfigurationSection _sapinhoSection;
+
     private readonly Dictionary<string, DayPlan> _scheduler;
 
-    public InstagramWorker(ILogger<InstagramWorker> logger, IHttpClientFactory httpClientFactory, IConfiguration configuration)
+    private VideoProductionService _videoProductionService;
+    private Instagram _instagramService;
+    private TikTok _tiktokService;
+
+    public SocialMediaWorker(ILogger<SocialMediaWorker> logger, IHttpClientFactory httpClientFactory, IConfiguration configuration, IHostApplicationLifetime hostLifetime)
     {
         try
         {
             _logger = logger;
             _httpClientFactory = httpClientFactory;
             _configuration = configuration;
+            _hostLifetime = hostLifetime;
+
             _sapinhoSection = _configuration.GetSection("SapinhosPrint");
             _scheduler = _configuration.GetSection("Scheduler").Get<Dictionary<string, DayPlan>>() ?? new();
+
+            _videoProductionService = new VideoProductionService(_configuration, _httpClientFactory, _logger);
+
+            _tiktokService = new TikTok(_configuration, _logger, _httpClientFactory);
+            _instagramService = new Instagram(_configuration, _logger, _httpClientFactory, _videoProductionService);
         }
         catch (Exception ex)
         {
@@ -76,40 +92,127 @@ public class InstagramWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation("--- Sapinhos Print: Serviço Iniciado ---");
+
+        if ((_instagramService == null || !_instagramService.isActive) && (_tiktokService == null || !_tiktokService.isActive))
+        {
+            _logger.LogError("❌ Nenhuma plataforma ativa. Verifique as configurações.");
+            _hostLifetime?.StopApplication();
+            return;
+        }
+
+        if (_tiktokService.isActive && !string.IsNullOrEmpty(_tiktokService?._tiktokconfig.Code))
+        {
+            _logger.LogInformation("🔑 Código de autenticação do TikTok encontrado. Iniciando processo de obtenção do token...");
+
+            await _tiktokService.ObterTokenInicial(_tiktokService._tiktokconfig.Code);
+            _tiktokService.SalvarNovoTokenNoJson(_tiktokService._tiktokconfig.AccessToken, _tiktokService._tiktokconfig.RefreshToken);
+        }
+
         string ultimoMinutoPostado = "";
+        string ultimoMinutoAcordado = "";
+        string ultimoMinutoRenovado = "";
 
         while (!stoppingToken.IsCancellationRequested)
         {
             var agora = DateTime.Now;
+            var horaAlvoParaAcordar = agora.AddMinutes(10).ToString("HH:mm");
+
             string horaAtual = agora.ToString("HH:mm");
+            string diaSemana = agora.DayOfWeek.ToString();
 
-            if (horaAtual != ultimoMinutoPostado)
+            if(_tiktokService?.isActive == true && horaAtual == _tiktokService._tiktokconfig.ExpireTime && horaAtual != ultimoMinutoRenovado)
             {
-                string diaSemana = agora.DayOfWeek.ToString();
+                _logger.LogInformation("🔄 Token do TikTok expirado. Iniciando processo de renovação...");
 
-                if (_scheduler.TryGetValue(diaSemana, out var planoHoje))
+                await _tiktokService.RefreshTikTokToken(_tiktokService._tiktokconfig.RefreshToken);
+                _tiktokService.SalvarNovoTokenNoJson(_tiktokService._tiktokconfig.AccessToken, _tiktokService._tiktokconfig.RefreshToken);
+                ultimoMinutoRenovado = horaAtual;
+            }
+
+            if (_scheduler.TryGetValue(diaSemana, out var planoHoje))
+            {
+                if (horaAtual != ultimoMinutoAcordado)
                 {
-                    // --- BLOCO STORIES ---
-                    if (planoHoje.Stories?.Time != null && planoHoje.Stories.Time.Contains(horaAtual))
+                    if (planoHoje.Stories.Time.Contains(horaAlvoParaAcordar) || planoHoje.Feeds?.FirstOrDefault(f => f.Time == horaAlvoParaAcordar) != null)
                     {
+                        await WakeUpServer();
+                        ultimoMinutoAcordado = horaAtual;
+                    }
+                }
+
+                if (horaAtual != ultimoMinutoPostado)
+                {
+                    List<MediaFileInfo> midiasStory;
+
+                    // --- BLOCO STORIES ---
+                    if (_instagramService.isActive && planoHoje.Stories?.Time != null && planoHoje.Stories.Time.Contains(horaAtual))
+                    {
+                        midiasStory = await RandomStory(planoHoje.Stories.Search, "1", "story");
+
+                        if(midiasStory == null || midiasStory.Count == 0)
+                        {
+                            _logger.LogWarning("⚠️ Nenhuma mídia encontrada para o story agendado às {h} com a busca '{s}'", horaAtual, planoHoje.Stories.Search);
+                        }
+
                         _logger.LogInformation("⏰ Hora do Story! ({h})", horaAtual);
-                        await ExecutarFluxoPostagem(planoHoje.Stories.Search, "1", "story");
+                        await _instagramService.PublishStory(midiasStory);
                         ultimoMinutoPostado = horaAtual;
                     }
 
                     // --- BLOCO FEEDS ---
                     var feedAgendado = planoHoje.Feeds?.FirstOrDefault(f => f.Time == horaAtual);
+
                     if (feedAgendado != null)
                     {
-                        _logger.LogInformation("⏰ Hora do Feed! ({h}) - Qtd: {n}", horaAtual, feedAgendado.Image);
-                        await ExecutarFluxoPostagem(feedAgendado.Search, feedAgendado.Image, "feed");
+                        midiasStory = await RandomStory(planoHoje.Stories.Search, feedAgendado.Image, "feed", feedAgendado.IsVideo);
+
+                        if(midiasStory == null || midiasStory.Count == 0)
+                        {
+                            _logger.LogWarning("⚠️ Nenhuma mídia encontrada para o feed agendado às {h} com a busca '{s}'", horaAtual, feedAgendado.Search);
+                            break;
+                        }
+
+                        if(_instagramService.isActive && midiasStory.Count == 1)
+                        {
+                            _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando 1 imagem", horaAtual);
+                            await _instagramService.PublishFeedImage(midiasStory.First());
+                        }
+
+                        if (feedAgendado.IsVideo)
+                        {
+                            _logger.LogInformation("⏰ Hora do Reels! ({h})", horaAtual);
+                            string videoPath = await _videoProductionService.CrateVideoSlide(feedAgendado.Search, midiasStory);
+
+                            if (_instagramService.isActive)
+                            {
+                                await _instagramService.PublishReels(videoPath, midiasStory);
+                            }
+
+                            if (_tiktokService.isActive)
+                            {
+                                byte[] videoBytes = await System.IO.File.ReadAllBytesAsync(videoPath);
+
+                                _logger.LogInformation("⏰ Hora do TikTok! ({h})", horaAtual);
+                                await _tiktokService.UploadVideoDiretoTikTok(videoBytes, midiasStory[0].Caption);
+                            }   
+                        }
+                        else
+                        {
+                            _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando {qtd} imagens", horaAtual, midiasStory.Count);
+
+                            if (_instagramService.isActive)
+                            {
+                                await _instagramService.PublishFeedImages(midiasStory);
+                            }
+                        }
+
                         ultimoMinutoPostado = horaAtual;
                     }
                 }
-                else
-                {
-                    _logger.LogDebug("ℹ️ Nenhum agendamento para {d} às {h}", diaSemana, horaAtual);
-                }
+            }
+            else
+            {
+                _logger.LogDebug("ℹ️ Nenhum agendamento para {d} às {h}", diaSemana, horaAtual);
             }
 
             await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
@@ -118,219 +221,55 @@ public class InstagramWorker : BackgroundService
         _logger.LogInformation("--- Sapinhos Print: Serviço Finalizado ---");
     }
 
-    private async Task ExecutarFluxoPostagem(string search, string qtdImagens, string destino)
+    private async Task WakeUpServer()
     {
         try
         {
-            var nodeClient = _httpClientFactory.CreateClient("NodeBackend");
-            var parameters = new Dictionary<string, string> {
-                { "search", search },
-                { "image", qtdImagens },
-                { "type", destino }
-            };
+            _logger.LogInformation("⏳ Acordando o servidor Node para o agendamento das {h}...", DateTime.Now.AddMinutes(10).ToString("HH:mm"));
 
-            var content = new FormUrlEncodedContent(parameters);
-            var response = await nodeClient.PostAsync("api/random-story", content);
+            var nodeClient = _httpClientFactory.CreateClient("NodeBackend");
+            var response = await nodeClient.GetAsync("api/wakeup");
 
             if (!response.IsSuccessStatusCode)
             {
                 var erroBody = await response.Content.ReadAsStringAsync();
-                _logger.LogError("❌ Erro no Node: {status} - {msg}", response.StatusCode, erroBody);
+                _logger.LogError("❌ Falha ao acordar o servidor Node: {status} - {msg}", response.StatusCode, erroBody);
                 return;
             }
 
             var json = await response.Content.ReadAsStringAsync();
-            var items = JsonDocument.Parse(json).RootElement.EnumerateArray().ToList();
-            string nodeUrl = _sapinhoSection["NodeUrl"];
-
-            if (destino == "story")
-            {
-                string url = $"{nodeUrl}media/{items[0].GetProperty("fileId").GetString()}/{items[0].GetProperty("name").GetString()}";
-                string cId = await CrateStoreItem(url, _httpClientFactory);
-                
-                if (!string.IsNullOrEmpty(cId))
-                {
-                    await PublishMediaContainer(cId, _httpClientFactory);
-                }
-            }
-            else
-            {
-                string caption = items[0].GetProperty("caption").GetString();
-                
-                if (items.Count == 1)
-                {
-                    string url = $"{nodeUrl}media/{items[0].GetProperty("fileId").GetString()}/{items[0].GetProperty("name").GetString()}";
-                    string cId = await CreateFeedItem(url, caption, _httpClientFactory);
-                    
-                    if (!string.IsNullOrEmpty(cId))
-                    {
-                        await PublishMediaContainer(cId, _httpClientFactory);
-                    }
-                }
-                else
-                {
-                    var childrenIds = new List<string>();
-                    foreach (var item in items)
-                    {
-                        string url = $"{nodeUrl}media/{item.GetProperty("fileId").GetString()}/{item.GetProperty("name").GetString()}";
-                        string childId = await CreateCarouselFeedItem(url, _httpClientFactory);
-                        
-                        if (!string.IsNullOrEmpty(childId))
-                        {
-                            childrenIds.Add(childId);
-                        }
-                    }
-
-                    string masterId = await CreateCarouselContainer(childrenIds, caption, _httpClientFactory);
-                    
-                    if (!string.IsNullOrEmpty(masterId))
-                    {
-                        await PublishMediaContainer(masterId, _httpClientFactory);
-                    }
-                }
-            }
+            _logger.LogInformation("✅ Node acordado com sucesso: {msg}", json);
         }
         catch (Exception ex)
         {
-            _logger.LogError("💥 Erro no fluxo de postagem: {msg}", ex.Message);
+            _logger.LogError("💥 Erro ao acordar o servidor Node: {msg}", ex.Message);
         }
     }
 
-    private async Task<string> CrateStoreItem(string imageUrl, IHttpClientFactory factory)
+    private async Task<List<MediaFileInfo>> RandomStory(string search, string qtdImagens, string destino, bool isVideo = false)
     {
-        var client = factory.CreateClient("InstagramAPI");
+        var nodeClient = _httpClientFactory.CreateClient("NodeBackend");
         var parameters = new Dictionary<string, string> {
-            { "image_url", imageUrl },
-            { "media_type", "STORIES" },
-            { "access_token", _sapinhoSection["InstagramToken"] }
-        };
+                    { "search", search },
+                    { "image", qtdImagens },
+                    { "type", destino },
+                    { "hasVoice", isVideo.ToString() }
+                };
 
-        var response = await client.PostAsync($"https://graph.facebook.com/v25.0/{_sapinhoSection["InstagramId"]}/media", new FormUrlEncodedContent(parameters));
-        var result = await response.Content.ReadAsStringAsync();
-        
-        return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
-    }
+        var content = new FormUrlEncodedContent(parameters);
+        var response = await nodeClient.PostAsync("api/random-story", content);
 
-    private async Task<string> CreateFeedItem(string url, string caption, IHttpClientFactory factory)
-    {
-        var client = factory.CreateClient("InstagramAPI");
-        var parameters = new Dictionary<string, string> {
-            { "image_url", url },
-            { "caption", caption },
-            { "access_token", _sapinhoSection["InstagramToken"] }
-        };
-
-        var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_sapinhoSection["InstagramId"]}/media", new FormUrlEncodedContent(parameters));
-        var result = await response.Content.ReadAsStringAsync();
-        
-        return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
-    }
-
-    private async Task<string> CreateCarouselFeedItem(string imageUrl, IHttpClientFactory factory)
-    {
-        var client = factory.CreateClient("InstagramAPI");
-        var parameters = new Dictionary<string, string> {
-            { "image_url", imageUrl },
-            { "is_carousel_item", "true" },
-            { "access_token", _sapinhoSection["InstagramToken"] }
-        };
-
-        var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_sapinhoSection["InstagramId"]}/media", new FormUrlEncodedContent(parameters));
-        var result = await response.Content.ReadAsStringAsync();
-        
-        return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
-    }
-
-    private async Task<string> CreateCarouselContainer(List<string> ids, string caption, IHttpClientFactory factory)
-    {
-        var client = factory.CreateClient("InstagramAPI");
-        var parameters = new Dictionary<string, string> {
-            { "caption", caption },
-            { "media_type", "CAROUSEL" },
-            { "children", string.Join(",", ids) },
-            { "access_token", _sapinhoSection["InstagramToken"] }
-        };
-
-        var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_sapinhoSection["InstagramId"]}/media", new FormUrlEncodedContent(parameters));
-        var result = await response.Content.ReadAsStringAsync();
-        
-        return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
-    }
-
-    private async Task PublishMediaContainer(string creationId, IHttpClientFactory factory)
-    {
-        var client = factory.CreateClient("InstagramAPI");
-        string instagramId = _sapinhoSection["InstagramId"] ?? "";
-        string instagramToken = _sapinhoSection["InstagramToken"] ?? "";
-
-        _logger.LogInformation("⏳ Iniciando verificação de processamento para o Container: {id}", creationId);
-
-        bool pronto = false;
-        int tentativas = 0;
-
-        while (!pronto && tentativas < 12)
+        if (!response.IsSuccessStatusCode)
         {
-            tentativas++;
-            await Task.Delay(TimeSpan.FromSeconds(5));
-
-            try
-            {
-                var statusUrl = $"https://graph.facebook.com/v20.0/{creationId}?fields=status_code&access_token={instagramToken}";
-                var check = await client.GetAsync(statusUrl);
-                var result = await check.Content.ReadAsStringAsync();
-
-                if (check.IsSuccessStatusCode)
-                {
-                    var statusCode = JsonDocument.Parse(result).RootElement.GetProperty("status_code").GetString();
-                    _logger.LogDebug("🔍 Status da mídia (Tentativa {n}): {status}", tentativas, statusCode);
-
-                    if (statusCode == "FINISHED")
-                    {
-                        pronto = true;
-                        _logger.LogInformation("✅ Mídia processada com sucesso em {s}s.", tentativas * 5);
-                    }
-                    else if (statusCode == "ERROR")
-                    {
-                        _logger.LogError("❌ Instagram reportou erro no processamento da mídia.");
-                        return;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning("⚠️ Falha ao consultar status: {msg}. Tentando novamente...", ex.Message);
-            }
+            var erroBody = await response.Content.ReadAsStringAsync();
+            _logger.LogError("❌ Falha ao obter mídia do Node: {status} - {msg}", response.StatusCode, erroBody);
+            return new List<MediaFileInfo>();
         }
 
-        if (!pronto)
-        {
-            _logger.LogError("⏰ Tempo esgotado para processamento da mídia. Não será possível publicar.");
-            return;
-        }
+        var json = await response.Content.ReadAsStringAsync();
+        var result = JsonSerializer.Deserialize<List<MediaFileInfo>>(json);
 
-        try
-        {
-            var parameters = new Dictionary<string, string>
-            {
-                { "creation_id", creationId },
-                { "access_token", _sapinhoSection["InstagramToken"] }
-            };
-
-            var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_sapinhoSection["InstagramId"]}/media_publish", new FormUrlEncodedContent(parameters));
-
-            if (response.IsSuccessStatusCode)
-            {
-                _logger.LogInformation("🚀 Mídia postada com sucesso!");
-            }
-            else
-            {
-                _logger.LogError("❌ Falha na publicação: {res}", await response.Content.ReadAsStringAsync());
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError("💥 Erro ao publicar mídia: {msg}", ex.Message);
-        }
+        return result ?? new List<MediaFileInfo>();
     }
 }
 
@@ -351,4 +290,20 @@ public class FeedPlan
     public string Search { get; set; } = "";
     public string Time { get; set; } = "";
     public string Image { get; set; } = "1";
+    public bool IsVideo { get; set; } = false;
+}
+
+public class MediaFileInfo
+{
+    public string FileId { get; set; }
+
+    public string Name { get; set; }
+
+    public string Tag { get; set; }
+
+    public string MimeType { get; set; }
+
+    public string Caption { get; set; }
+
+    public string Voice { get; set; }
 }
