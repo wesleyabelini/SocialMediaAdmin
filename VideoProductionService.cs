@@ -118,6 +118,12 @@ namespace SocialMediaAdmin
                 audioPath = await GerarNarracaoAsync(items[0].Voice);
             }
 
+            if (string.IsNullOrEmpty(audioPath))
+            {
+                _logger.LogWarning("⚠️ Falha ao gerar narração, usando áudio padrão.");
+                audioPath = tempFolder + "defaultVoice.mp3";
+            }
+
             List<string> urls = items.Select(i => $"{nodeUrl}media/{i.FileId}/{i.Name}").ToList();
             List<string> caminhosLocais = await DownloadImagensParaLocal(urls);
 
