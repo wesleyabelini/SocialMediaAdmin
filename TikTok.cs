@@ -1,5 +1,6 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -13,7 +14,9 @@ namespace SocialMediaAdmin
         private readonly ILogger<SocialMediaWorker> _logger;
 
         private readonly IHttpClientFactory _httpClientFactory;
+
         private readonly IConfigurationSection _sapinhoSection;
+        private readonly IConfigurationSection _tiktokSection;
 
         public TikTokConfig _tiktokconfig;
         public bool isActive;
@@ -25,32 +28,118 @@ namespace SocialMediaAdmin
             _httpClientFactory = httpClientFactory;
 
             _sapinhoSection = _configuration.GetSection("SapinhosPrint");
+            _tiktokSection = _configuration.GetSection("SapinhosPrint:TikTokConfig");
 
-            _tiktokconfig = _sapinhoSection.Get<TikTokConfig>() ?? new TikTokConfig();
+            _tiktokconfig = _tiktokSection.Get<TikTokConfig>() ?? new TikTokConfig();
             isActive = _tiktokconfig != null && !string.IsNullOrEmpty(_tiktokconfig.ClientKey) && !string.IsNullOrEmpty(_tiktokconfig.ClientSecret);
         }
 
-        public async Task ObterTokenInicial(string code)
+        public async Task ObterTokenInicial() 
         {
-            var client = _httpClientFactory.CreateClient();
+            AbrirNavegadorParaAutenticacao();
+
+            _logger.LogInformation("⏳ Aguardando autorização do TikTok... Por favor, autorize a aplicação no navegador.");
+
+            Task.Delay(10000).Wait();
+
+            string code = await GetTikTokAccess();
+
+            if(string.IsNullOrEmpty(code))
+            {
+                _logger.LogError("❌ Código de autorização do TikTok não obtido. Verifique o processo de autenticação.");
+                return;
+            }
+
+            var client = _httpClientFactory.CreateClient("TikTokAPI");
             var content = new FormUrlEncodedContent(new[]
             {
                 new KeyValuePair<string, string>("client_key", _tiktokconfig.ClientKey),
                 new KeyValuePair<string, string>("client_secret", _tiktokconfig.ClientSecret),
                 new KeyValuePair<string, string>("code", code),
                 new KeyValuePair<string, string>("grant_type", "authorization_code"),
-                new KeyValuePair<string, string>("redirect_uri", "https://sapinhosprint.com.br/callback")
+                new KeyValuePair<string, string>("redirect_uri", "https://sapinhosprintapi-a3hramfthxgkfbfm.centralus-01.azurewebsites.net/api/capturar-tiktok")
             });
 
             var response = await client.PostAsync("https://open.tiktokapis.com/v2/oauth/token/", content);
             var result = await response.Content.ReadAsStringAsync();
 
-            _logger.LogInformation("🔑 Resultado do Token: {json}", result);
+            if (response.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(result);
+                var root = doc.RootElement;
+
+                _tiktokconfig.AccessToken = root.GetProperty("access_token").GetString();
+                _tiktokconfig.RefreshToken = root.GetProperty("refresh_token").GetString();
+
+                _logger.LogInformation("✅ Token obtido com sucesso e carregado em memória.");
+
+                await SalvarNovoTokenNoJson(_tiktokconfig.AccessToken, _tiktokconfig.RefreshToken);
+
+                _logger.LogInformation("💾 Tokens do TikTok salvos no appsettings.json para uso futuro.");
+            }
+            else
+            {
+                _logger.LogError("❌ Erro ao trocar code por token: {res}", result);
+            }
         }
 
-        public async Task<string?> RefreshTikTokToken(string refreshToken)
+        public void AbrirNavegadorParaAutenticacao()
         {
-            var client = _httpClientFactory.CreateClient();
+            string state = new Random().Next(1000, 9999).ToString();
+            string url = $"https://www.tiktok.com/v2/auth/authorize/" +
+                         $"?client_key={_tiktokconfig.ClientKey}" +
+                         $"&scope=user.info.basic,video.upload,user.info.stats,user.info.profile,video.list,video.publish" +
+                         $"&response_type=code" +
+                         $"&redirect_uri=https://sapinhosprintapi-a3hramfthxgkfbfm.centralus-01.azurewebsites.net/api/capturar-tiktok" +
+                         $"&state={state}";
+
+            _logger.LogInformation("🌐 Abrindo navegador para autorização do TikTok...");
+
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = url,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("❌ Não foi possível abrir o navegador automaticamente: {msg}. Abra manualmente: {url}", ex.Message, url);
+            }
+        }
+
+        private async Task<string?> GetTikTokAccess()
+        {
+            try
+            {
+                string nodeUrl = _sapinhoSection["NodeUrl"] ?? "";
+                var nodeClient = _httpClientFactory.CreateClient("NodeBackend");
+
+                var response = await nodeClient.GetAsync($"{nodeUrl}api/tiktok-bridge");
+
+                if (response.IsSuccessStatusCode)
+                {
+                    var json = await response.Content.ReadAsStringAsync();
+                    using var doc = JsonDocument.Parse(json);
+
+                    if (doc.RootElement.TryGetProperty("code", out var codeElement))
+                    {
+                        return codeElement.GetString();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("💥 Erro ao buscar código na ponte do Node: {msg}", ex.Message);
+            }
+
+            return null;
+        }
+
+        public async Task RefreshTikTokToken(string refreshToken)
+        {
+            var client = _httpClientFactory.CreateClient("TikTokAPI");
 
             var dict = new Dictionary<string, string>
             {
@@ -61,32 +150,36 @@ namespace SocialMediaAdmin
             };
 
             var response = await client.PostAsync("https://open.tiktokapis.com/v2/oauth/token/", new FormUrlEncodedContent(dict));
+            var result = await response.Content.ReadAsStringAsync();
 
             if (response.IsSuccessStatusCode)
             {
-                var json = await response.Content.ReadAsStringAsync();
-                _logger.LogInformation("✅ Token do TikTok renovado com sucesso.");
-                return json;
+                using var doc = JsonDocument.Parse(result);
+                var data = doc.RootElement.GetProperty("data");
+
+                _tiktokconfig.AccessToken = data.GetProperty("access_token").GetString();
+                _tiktokconfig.RefreshToken = data.GetProperty("refresh_token").GetString();
+
+                await SalvarNovoTokenNoJson(_tiktokconfig.AccessToken, _tiktokconfig.RefreshToken);
+
+                _logger.LogInformation("✅ Token do TikTok renovado com sucesso!");
             }
 
             _logger.LogError("❌ Falha ao renovar token TikTok: {status}", response.StatusCode);
-            return null;
         }
 
         public async Task<bool> UploadVideoDiretoTikTok(byte[] videoBytes, string caption)
         {
             try
             {
-                string accessToken = _sapinhoSection.GetValue<string>("AccessToken") ?? string.Empty;
-
-                if (string.IsNullOrEmpty(accessToken))
+                if (string.IsNullOrEmpty(_tiktokconfig.AccessToken))
                 {
                     _logger.LogError("❌ AccessToken do TikTok não encontrado no appsettings.");
                     return false;
                 }
 
-                var client = _httpClientFactory.CreateClient();
-                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+                var client = _httpClientFactory.CreateClient("TikTokAPI");
+                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _tiktokconfig.AccessToken);
 
                 long videoSize = videoBytes.Length;
 
@@ -95,8 +188,12 @@ namespace SocialMediaAdmin
                     post_info = new
                     {
                         title = caption,
-                        privacy_level = "PUBLIC_TO_EVERYONE", // Ou "SELF_ONLY" para testar sem ninguém ver
-                        video_label = "COMMERCIAL_CONTENT"    // Bom para a Sapinhos Print
+                        //privacy_level = "PUBLIC_TO_EVERYONE",
+                        privacy_level = "SELF_ONLY",
+                        //video_label = "COMMERCIAL_CONTENT",
+                        video_label = "UNSPECIFIED",
+                        brand_content_toggle = false,
+                        brand_organic_toggle = false
                     },
                     source_info = new
                     {
@@ -146,7 +243,7 @@ namespace SocialMediaAdmin
             }
         }
 
-        public void SalvarNovoTokenNoJson(string novoAccessToken, string novoRefreshToken)
+        public async Task SalvarNovoTokenNoJson(string novoAccessToken, string novoRefreshToken)
         {
             try
             {
@@ -163,23 +260,23 @@ namespace SocialMediaAdmin
 
                 if (rootNode != null)
                 {
-                    var tikTokSection = rootNode["SapinhosPrint"]?["TikTok"];
+                    var sectionToUpdate = rootNode["SapinhosPrint"]?["TikTokConfig"];
 
-                    if (tikTokSection != null)
+                    if (sectionToUpdate != null)
                     {
-                        tikTokSection["AccessToken"] = novoAccessToken;
-                        tikTokSection["RefreshToken"] = novoRefreshToken;
-                        tikTokSection["ExpireTime"] = DateTime.Now.AddHours(23).ToString("HH:mm");
-                        tikTokSection["Code"] = "";
+                        sectionToUpdate["AccessToken"] = novoAccessToken;
+                        sectionToUpdate["RefreshToken"] = novoRefreshToken;
+                        sectionToUpdate["ExpireTime"] = DateTime.Now.AddHours(23).ToString("yyyy-MM-dd HH:mm:ss");
 
                         var options = new JsonSerializerOptions { WriteIndented = true };
+
                         File.WriteAllText(path, rootNode.ToJsonString(options));
 
-                        _logger.LogInformation("💾 [Sapinhos Print] Tokens do TikTok atualizados no appsettings.json!");
+                        _logger.LogInformation("💾 [Sapinhos Print] appsettings.json atualizado com SUCESSO!");
                     }
                     else
                     {
-                        _logger.LogError("❌ Seção 'SapinhosPrint:TikTok' não encontrada no JSON para atualização.");
+                        _logger.LogError("❌ Falha ao localizar 'SapinhosPrint:TikTokConfig' dentro do arquivo lido.");
                     }
                 }
             }
@@ -192,7 +289,6 @@ namespace SocialMediaAdmin
 
     public class TikTokConfig
     {
-        public string Code { get; set; }
         public string ClientKey { get; set; }
         public string ClientSecret { get; set; }
         public string AccessToken { get; set; }

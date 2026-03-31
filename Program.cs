@@ -1,10 +1,13 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
 using SocialMediaAdmin;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 using IHost host = Host.CreateDefaultBuilder(args)
     .UseWindowsService(options =>
@@ -33,22 +36,29 @@ using IHost host = Host.CreateDefaultBuilder(args)
     })
     .ConfigureServices((context, services) =>
     {
+        services.AddSingleton<TikTok>();
+        services.AddSingleton<Instagram>();
+        services.AddSingleton<VideoProductionService>();
+
         var sapinhoSection = context.Configuration.GetSection("SapinhosPrint");
         string nodeUrl = sapinhoSection["NodeUrl"] ?? "";
 
-        services.AddHttpClient("NodeBackend", client => 
-        { 
-            client.BaseAddress = new Uri(nodeUrl); 
+        services.AddHttpClient("NodeBackend", client =>
+        {
+            client.BaseAddress = new Uri(nodeUrl);
             client.Timeout = TimeSpan.FromSeconds(300);
         });
 
         services.AddHttpClient("InstagramAPI");
+        services.AddHttpClient("TikTokAPI");
+
 
         services.AddHostedService<SocialMediaWorker>();
     })
     .Build();
 
 await host.RunAsync();
+
 
 public class SocialMediaWorker : BackgroundService
 {
@@ -66,7 +76,7 @@ public class SocialMediaWorker : BackgroundService
     private Instagram _instagramService;
     private TikTok _tiktokService;
 
-    public SocialMediaWorker(ILogger<SocialMediaWorker> logger, IHttpClientFactory httpClientFactory, IConfiguration configuration, IHostApplicationLifetime hostLifetime)
+    public SocialMediaWorker(ILogger<SocialMediaWorker> logger, IHttpClientFactory httpClientFactory, IConfiguration configuration, IHostApplicationLifetime hostLifetime, TikTok tiktok, Instagram insta, VideoProductionService videoP)
     {
         try
         {
@@ -78,10 +88,10 @@ public class SocialMediaWorker : BackgroundService
             _sapinhoSection = _configuration.GetSection("SapinhosPrint");
             _scheduler = _configuration.GetSection("Scheduler").Get<Dictionary<string, DayPlan>>() ?? new();
 
-            _videoProductionService = new VideoProductionService(_configuration, _httpClientFactory, _logger);
+            _videoProductionService = videoP;
 
-            _tiktokService = new TikTok(_configuration, _logger, _httpClientFactory);
-            _instagramService = new Instagram(_configuration, _logger, _httpClientFactory, _videoProductionService);
+            _tiktokService = tiktok;
+            _instagramService = insta;
         }
         catch (Exception ex)
         {
@@ -100,12 +110,19 @@ public class SocialMediaWorker : BackgroundService
             return;
         }
 
-        if (_tiktokService.isActive && !string.IsNullOrEmpty(_tiktokService?._tiktokconfig.Code))
+        if (_tiktokService != null && _tiktokService.isActive)
         {
-            _logger.LogInformation("🔑 Código de autenticação do TikTok encontrado. Iniciando processo de obtenção do token...");
+            if (string.IsNullOrEmpty(_tiktokService._tiktokconfig.AccessToken))
+            {
+                _logger.LogWarning("⚠️ TikTok sem AccessToken. Verificando ponte no Node...");
+                await _tiktokService.ObterTokenInicial();
 
-            await _tiktokService.ObterTokenInicial(_tiktokService._tiktokconfig.Code);
-            _tiktokService.SalvarNovoTokenNoJson(_tiktokService._tiktokconfig.AccessToken, _tiktokService._tiktokconfig.RefreshToken);
+                if (string.IsNullOrEmpty(_tiktokService._tiktokconfig.AccessToken))
+                {
+                    _logger.LogError("❌ Não foi possível obter credenciais do TikTok. Desativando módulo TikTok.");
+                    _tiktokService.isActive = false;
+                }
+            }
         }
 
         string ultimoMinutoPostado = "";
@@ -120,13 +137,17 @@ public class SocialMediaWorker : BackgroundService
             string horaAtual = agora.ToString("HH:mm");
             string diaSemana = agora.DayOfWeek.ToString();
 
-            if(_tiktokService?.isActive == true && horaAtual == _tiktokService._tiktokconfig.ExpireTime && horaAtual != ultimoMinutoRenovado)
+            if (_tiktokService?.isActive == true && !string.IsNullOrEmpty(_tiktokService._tiktokconfig.ExpireTime))
             {
-                _logger.LogInformation("🔄 Token do TikTok expirado. Iniciando processo de renovação...");
+                if (DateTime.TryParse(_tiktokService._tiktokconfig.ExpireTime, out DateTime dataExpiracao))
+                {
+                    if (agora >= dataExpiracao.AddMinutes(-30))
+                    {
+                        _logger.LogInformation("🔄 Token do TikTok próximo da expiração ({exp}). Renovando...", dataExpiracao);
 
-                await _tiktokService.RefreshTikTokToken(_tiktokService._tiktokconfig.RefreshToken);
-                _tiktokService.SalvarNovoTokenNoJson(_tiktokService._tiktokconfig.AccessToken, _tiktokService._tiktokconfig.RefreshToken);
-                ultimoMinutoRenovado = horaAtual;
+                        await _tiktokService.RefreshTikTokToken(_tiktokService._tiktokconfig.RefreshToken);
+                    }
+                }
             }
 
             if (_scheduler.TryGetValue(diaSemana, out var planoHoje))
@@ -164,7 +185,7 @@ public class SocialMediaWorker : BackgroundService
 
                     if (feedAgendado != null)
                     {
-                        midiasStory = await RandomStory(planoHoje.Stories.Search, feedAgendado.Image, "feed", feedAgendado.IsVideo);
+                        midiasStory = await RandomStory(feedAgendado.Search, feedAgendado.Image, "feed", feedAgendado.IsVideo);
 
                         if(midiasStory == null || midiasStory.Count == 0)
                         {
@@ -295,15 +316,21 @@ public class FeedPlan
 
 public class MediaFileInfo
 {
+    [JsonPropertyName("fileId")]
     public string FileId { get; set; }
 
+    [JsonPropertyName("name")]
     public string Name { get; set; }
 
+    [JsonPropertyName("tag")]
     public string Tag { get; set; }
 
+    [JsonPropertyName("mimeType")]
     public string MimeType { get; set; }
 
+    [JsonPropertyName("caption")]
     public string Caption { get; set; }
 
+    [JsonPropertyName("voice")]
     public string Voice { get; set; }
 }

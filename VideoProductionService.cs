@@ -12,11 +12,14 @@ namespace SocialMediaAdmin
         private readonly ILogger<SocialMediaWorker> _logger;
 
         private readonly IHttpClientFactory _httpClientFactory;
+
         private readonly IConfigurationSection _sapinhoSection;
-        private readonly string _elevenKey;
-        private readonly string _elevenVoiceId;
+        private readonly IConfigurationSection _elevenLabsSection;
+
         private readonly string _tempFolder;
         private readonly string _musicFolder;
+
+        public ElevenLabsConfig _elevenLabsConfig;
 
         public VideoProductionService(IConfiguration configuration, IHttpClientFactory httpClientFactory, ILogger<SocialMediaWorker> logger)
         {
@@ -25,10 +28,11 @@ namespace SocialMediaAdmin
                 _configuration = configuration;
                 _logger = logger;
                 _httpClientFactory = httpClientFactory;
-                _sapinhoSection = _configuration.GetSection("SapinhosPrint");
 
-                _elevenKey = _sapinhoSection.GetValue<string>("ElevenLabsKey") ?? string.Empty;
-                _elevenVoiceId = _sapinhoSection.GetValue<string>("ElevenLabsVoiceId") ?? string.Empty;
+                _sapinhoSection = _configuration.GetSection("SapinhosPrint");
+                _elevenLabsSection = _configuration.GetSection("SapinhosPrint:ElevenLabsConfig");
+
+                _elevenLabsConfig = _elevenLabsSection.Get<ElevenLabsConfig>() ?? new ElevenLabsConfig();
 
                 _tempFolder = _sapinhoSection.GetValue<string>("TempFolder") ?? string.Empty;
                 _musicFolder = _sapinhoSection.GetValue<string>("MusicFolder") ?? string.Empty;
@@ -67,7 +71,7 @@ namespace SocialMediaAdmin
             try
             {
                 var client = _httpClientFactory.CreateClient();
-                client.DefaultRequestHeaders.Add("xi-api-key", _elevenKey);
+                client.DefaultRequestHeaders.Add("xi-api-key", _elevenLabsConfig.ElevenLabsKey);
 
                 var request = new
                 {
@@ -76,7 +80,7 @@ namespace SocialMediaAdmin
                     voice_settings = new { stability = 0.5, similarity_boost = 0.75 }
                 };
 
-                var response = await client.PostAsJsonAsync($"https://api.elevenlabs.io/v1/text-to-speech/{_elevenVoiceId}", request);
+                var response = await client.PostAsJsonAsync($"https://api.elevenlabs.io/v1/text-to-speech/{_elevenLabsConfig.ElevenLabsVoiceId}", request);
 
                 if (!response.IsSuccessStatusCode)
                 {
@@ -254,5 +258,11 @@ namespace SocialMediaAdmin
 
             return arquivos[new Random().Next(arquivos.Length)];
         }
+    }
+
+    public class ElevenLabsConfig
+    {
+        public string ElevenLabsKey { get; set; }
+        public string ElevenLabsVoiceId { get; set; }
     }
 }

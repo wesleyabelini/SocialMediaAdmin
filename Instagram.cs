@@ -11,7 +11,9 @@ namespace SocialMediaAdmin
         private readonly ILogger<SocialMediaWorker> _logger;
 
         private readonly IHttpClientFactory _httpClientFactory;
+
         private readonly IConfigurationSection _sapinhoSection;
+        private readonly IConfigurationSection _instagramSection;
 
         private VideoProductionService _videoProductionService;
 
@@ -23,10 +25,12 @@ namespace SocialMediaAdmin
             _configuration = configuration;
             _logger = logger;
             _httpClientFactory = httpClientFactory;
+
             _sapinhoSection = _configuration.GetSection("SapinhosPrint");
+            _instagramSection = _configuration.GetSection("SapinhosPrint:InstagramConfig");
 
             _videoProductionService = videoProductionService;
-            _instagramConfig = _sapinhoSection.Get<InstagramConfig>() ?? new InstagramConfig();
+            _instagramConfig = _instagramSection.Get<InstagramConfig>() ?? new InstagramConfig();
             isActive = _instagramConfig != null && !string.IsNullOrEmpty(_instagramConfig.InstagramId) && !string.IsNullOrEmpty(_instagramConfig.InstagramToken);
         }
 
