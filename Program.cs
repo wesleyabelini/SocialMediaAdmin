@@ -1,12 +1,9 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
 using SocialMediaAdmin;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using IHost host = Host.CreateDefaultBuilder(args)
@@ -36,9 +33,16 @@ using IHost host = Host.CreateDefaultBuilder(args)
     })
     .ConfigureServices((context, services) =>
     {
-        services.AddSingleton<TikTok>();
         services.AddSingleton<Instagram>();
         services.AddSingleton<VideoProductionService>();
+        services.AddSingleton<GemmaService>();
+        services.AddSingleton<CatalogIndexService>();
+        services.AddSingleton<QualidadeRegistryService>();
+        services.AddSingleton<LocalMediaSearchService>();
+        services.AddSingleton<TmdbService>();
+        services.AddSingleton<JikanService>();
+        services.AddSingleton<CatalogEmbeddingService>();
+        services.AddSingleton<TrendingLookupService>();
 
         var sapinhoSection = context.Configuration.GetSection("SapinhosPrint");
         string nodeUrl = sapinhoSection["NodeUrl"] ?? "";
@@ -50,10 +54,19 @@ using IHost host = Host.CreateDefaultBuilder(args)
         });
 
         services.AddHttpClient("InstagramAPI");
-        services.AddHttpClient("TikTokAPI");
 
+        services.AddHttpClient("TmdbAPI", client =>
+        {
+            client.BaseAddress = new Uri("https://api.themoviedb.org/3/");
+        });
+
+        services.AddHttpClient("JikanAPI", client =>
+        {
+            client.BaseAddress = new Uri("https://api.jikan.moe/v4/");
+        });
 
         services.AddHostedService<SocialMediaWorker>();
+        services.AddHostedService<TrendingSyncService>();
     })
     .Build();
 
@@ -68,15 +81,15 @@ public class SocialMediaWorker : BackgroundService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IConfiguration _configuration;
 
-    private readonly IConfigurationSection _sapinhoSection;
-
     private readonly Dictionary<string, DayPlan> _scheduler;
 
+    private GemmaService _gemmaService;
     private VideoProductionService _videoProductionService;
     private Instagram _instagramService;
-    private TikTok _tiktokService;
+    private LocalMediaSearchService _localMediaSearchService;
+    private TrendingLookupService _trendingLookupService;
 
-    public SocialMediaWorker(ILogger<SocialMediaWorker> logger, IHttpClientFactory httpClientFactory, IConfiguration configuration, IHostApplicationLifetime hostLifetime, TikTok tiktok, Instagram insta, VideoProductionService videoP)
+    public SocialMediaWorker(ILogger<SocialMediaWorker> logger, IHttpClientFactory httpClientFactory, IConfiguration configuration, IHostApplicationLifetime hostLifetime, Instagram insta, VideoProductionService videoP, GemmaService gemma, LocalMediaSearchService localMediaSearch, TrendingLookupService trendingLookup)
     {
         try
         {
@@ -84,13 +97,14 @@ public class SocialMediaWorker : BackgroundService
             _httpClientFactory = httpClientFactory;
             _configuration = configuration;
             _hostLifetime = hostLifetime;
+            _gemmaService = gemma;
+            _localMediaSearchService = localMediaSearch;
+            _trendingLookupService = trendingLookup;
 
-            _sapinhoSection = _configuration.GetSection("SapinhosPrint");
             _scheduler = _configuration.GetSection("Scheduler").Get<Dictionary<string, DayPlan>>() ?? new();
 
             _videoProductionService = videoP;
 
-            _tiktokService = tiktok;
             _instagramService = insta;
         }
         catch (Exception ex)
@@ -103,31 +117,15 @@ public class SocialMediaWorker : BackgroundService
     {
         _logger.LogInformation("--- Sapinhos Print: Serviço Iniciado ---");
 
-        if ((_instagramService == null || !_instagramService.isActive) && (_tiktokService == null || !_tiktokService.isActive))
+        if (_instagramService == null || !_instagramService.isActive)
         {
             _logger.LogError("❌ Nenhuma plataforma ativa. Verifique as configurações.");
             _hostLifetime?.StopApplication();
             return;
         }
 
-        if (_tiktokService != null && _tiktokService.isActive)
-        {
-            if (string.IsNullOrEmpty(_tiktokService._tiktokconfig.AccessToken))
-            {
-                _logger.LogWarning("⚠️ TikTok sem AccessToken. Verificando ponte no Node...");
-                await _tiktokService.ObterTokenInicial();
-
-                if (string.IsNullOrEmpty(_tiktokService._tiktokconfig.AccessToken))
-                {
-                    _logger.LogError("❌ Não foi possível obter credenciais do TikTok. Desativando módulo TikTok.");
-                    _tiktokService.isActive = false;
-                }
-            }
-        }
-
         string ultimoMinutoPostado = "";
         string ultimoMinutoAcordado = "";
-        string ultimoMinutoRenovado = "";
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -137,24 +135,11 @@ public class SocialMediaWorker : BackgroundService
             string horaAtual = agora.ToString("HH:mm");
             string diaSemana = agora.DayOfWeek.ToString();
 
-            if (_tiktokService?.isActive == true && !string.IsNullOrEmpty(_tiktokService._tiktokconfig.ExpireTime))
-            {
-                if (DateTime.TryParse(_tiktokService._tiktokconfig.ExpireTime, out DateTime dataExpiracao))
-                {
-                    if (agora >= dataExpiracao.AddMinutes(-30))
-                    {
-                        _logger.LogInformation("🔄 Token do TikTok próximo da expiração ({exp}). Renovando...", dataExpiracao);
-
-                        await _tiktokService.RefreshTikTokToken(_tiktokService._tiktokconfig.RefreshToken);
-                    }
-                }
-            }
-
             if (_scheduler.TryGetValue(diaSemana, out var planoHoje))
             {
                 if (horaAtual != ultimoMinutoAcordado)
                 {
-                    if (planoHoje.Stories.Time.Contains(horaAlvoParaAcordar) || planoHoje.Feeds?.FirstOrDefault(f => f.Time == horaAlvoParaAcordar) != null)
+                    if (planoHoje.Stories.Time.Contains(horaAlvoParaAcordar) || planoHoje.Feeds?.Where(f => f.Time == horaAlvoParaAcordar).Count() > 0)
                     {
                         await WakeUpServer();
                         ultimoMinutoAcordado = horaAtual;
@@ -168,15 +153,30 @@ public class SocialMediaWorker : BackgroundService
                     // --- BLOCO STORIES ---
                     if (_instagramService.isActive && planoHoje.Stories?.Time != null && planoHoje.Stories.Time.Contains(horaAtual))
                     {
-                        midiasStory = await RandomStory(planoHoje.Stories.Search, "1", "story");
+                        string? searchStory = await ResolverSearch(planoHoje.Stories.Search);
 
-                        if(midiasStory == null || midiasStory.Count == 0)
+                        if (searchStory == null)
                         {
-                            _logger.LogWarning("⚠️ Nenhuma mídia encontrada para o story agendado às {h} com a busca '{s}'", horaAtual, planoHoje.Stories.Search);
+                            _logger.LogWarning("⚠️ Story agendado às {h} pulado: Search '{s}' não pôde ser resolvido.", horaAtual, planoHoje.Stories.Search);
+                        }
+                        else
+                        {
+                            midiasStory = await _localMediaSearchService.BuscarMidiaLocal(searchStory, 1);
+
+                            if (midiasStory == null || midiasStory.Count == 0)
+                            {
+                                _logger.LogWarning("⚠️ Story agendado às {h} pulado: nenhuma mídia encontrada para a busca '{s}'", horaAtual, searchStory);
+                            }
+                            else
+                            {
+                                string legendaStory = await _gemmaService.GerarLegenda(searchStory, false);
+                                midiasStory[0].Caption = legendaStory;
+
+                                _logger.LogInformation("⏰ Hora do Story! ({h})", horaAtual);
+                                await _instagramService.PublishStory(midiasStory);
+                            }
                         }
 
-                        _logger.LogInformation("⏰ Hora do Story! ({h})", horaAtual);
-                        await _instagramService.PublishStory(midiasStory);
                         ultimoMinutoPostado = horaAtual;
                     }
 
@@ -185,45 +185,68 @@ public class SocialMediaWorker : BackgroundService
 
                     if (feedAgendado != null)
                     {
-                        midiasStory = await RandomStory(feedAgendado.Search, feedAgendado.Image, "feed", feedAgendado.IsVideo);
+                        string? searchFeed = await ResolverSearch(feedAgendado.Search);
 
-                        if(midiasStory == null || midiasStory.Count == 0)
+                        if (searchFeed == null)
                         {
-                            _logger.LogWarning("⚠️ Nenhuma mídia encontrada para o feed agendado às {h} com a busca '{s}'", horaAtual, feedAgendado.Search);
-                            break;
-                        }
-
-                        if(_instagramService.isActive && midiasStory.Count == 1)
-                        {
-                            _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando 1 imagem", horaAtual);
-                            await _instagramService.PublishFeedImage(midiasStory.First());
-                        }
-
-                        if (feedAgendado.IsVideo)
-                        {
-                            _logger.LogInformation("⏰ Hora do Reels! ({h})", horaAtual);
-                            string videoPath = await _videoProductionService.CrateVideoSlide(feedAgendado.Search, midiasStory);
-
-                            if (_instagramService.isActive)
-                            {
-                                await _instagramService.PublishReels(videoPath, midiasStory);
-                            }
-
-                            if (_tiktokService.isActive)
-                            {
-                                byte[] videoBytes = await System.IO.File.ReadAllBytesAsync(videoPath);
-
-                                _logger.LogInformation("⏰ Hora do TikTok! ({h})", horaAtual);
-                                await _tiktokService.UploadVideoDiretoTikTok(videoBytes, midiasStory[0].Caption);
-                            }   
+                            _logger.LogWarning("⚠️ Feed agendado às {h} pulado: Search '{s}' não pôde ser resolvido.", horaAtual, feedAgendado.Search);
                         }
                         else
                         {
-                            _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando {qtd} imagens", horaAtual, midiasStory.Count);
+                            int qtdImagens = int.TryParse(feedAgendado.Image, out int qtd) ? qtd : 1;
+                            midiasStory = await _localMediaSearchService.BuscarMidiaLocal(searchFeed, qtdImagens);
 
-                            if (_instagramService.isActive)
+                            if (midiasStory == null || midiasStory.Count == 0)
                             {
-                                await _instagramService.PublishFeedImages(midiasStory);
+                                _logger.LogWarning("⚠️ Feed agendado às {h} pulado: nenhuma mídia encontrada para a busca '{s}'", horaAtual, searchFeed);
+                            }
+                            else
+                            {
+                                string legendaLocal;
+                                string roteiroVoz = "";
+
+                                try
+                                {
+                                    legendaLocal = await _gemmaService.GerarLegenda(searchFeed, midiasStory.Count > 1);
+                                    roteiroVoz = await _gemmaService.GetRoteiroVoz(searchFeed, feedAgendado.IsVideo);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger.LogWarning("⚠️ Falha ao usar Gemma local. Usando legenda padrão. Erro: {msg}", ex.Message);
+                                    legendaLocal = "Confira esse modelo incrível da Sapinhos Print! 🐸 #sapinhosprint #3dprint";
+                                }
+
+                                foreach (var item in midiasStory)
+                                {
+                                    item.Caption = legendaLocal;
+                                    item.Voice = roteiroVoz;
+                                }
+
+                                if (_instagramService.isActive && midiasStory.Count == 1)
+                                {
+                                    _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando 1 imagem", horaAtual);
+                                    await _instagramService.PublishFeedImage(midiasStory.First());
+                                }
+
+                                if (feedAgendado.IsVideo)
+                                {
+                                    _logger.LogInformation("⏰ Hora do Reels! ({h})", horaAtual);
+                                    string videoPath = await _videoProductionService.CrateVideoSlide(searchFeed, midiasStory);
+
+                                    if (_instagramService.isActive)
+                                    {
+                                        await _instagramService.PublishReels(videoPath, midiasStory);
+                                    }
+                                }
+                                else
+                                {
+                                    _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando {qtd} imagens", horaAtual, midiasStory.Count);
+
+                                    if (_instagramService.isActive)
+                                    {
+                                        await _instagramService.PublishFeedImages(midiasStory);
+                                    }
+                                }
                             }
                         }
 
@@ -240,6 +263,15 @@ public class SocialMediaWorker : BackgroundService
         }
 
         _logger.LogInformation("--- Sapinhos Print: Serviço Finalizado ---");
+    }
+
+    private async Task<string?> ResolverSearch(string search)
+    {
+        string chave = search?.Trim().ToLowerInvariant() ?? "";
+
+        if (chave != "trending" && chave != "upcoming") return search;
+
+        return await _trendingLookupService.EscolherTituloAleatorioAsync(chave);
     }
 
     private async Task WakeUpServer()
@@ -267,31 +299,6 @@ public class SocialMediaWorker : BackgroundService
         }
     }
 
-    private async Task<List<MediaFileInfo>> RandomStory(string search, string qtdImagens, string destino, bool isVideo = false)
-    {
-        var nodeClient = _httpClientFactory.CreateClient("NodeBackend");
-        var parameters = new Dictionary<string, string> {
-                    { "search", search },
-                    { "image", qtdImagens },
-                    { "type", destino },
-                    { "hasVoice", isVideo.ToString() }
-                };
-
-        var content = new FormUrlEncodedContent(parameters);
-        var response = await nodeClient.PostAsync("api/random-story", content);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            var erroBody = await response.Content.ReadAsStringAsync();
-            _logger.LogError("❌ Falha ao obter mídia do Node: {status} - {msg}", response.StatusCode, erroBody);
-            return new List<MediaFileInfo>();
-        }
-
-        var json = await response.Content.ReadAsStringAsync();
-        var result = JsonSerializer.Deserialize<List<MediaFileInfo>>(json);
-
-        return result ?? new List<MediaFileInfo>();
-    }
 }
 
 public class DayPlan

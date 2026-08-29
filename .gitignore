@@ -405,3 +405,8 @@ FodyWeavers.xsd
 ffmpeg.exe
 ffplay.exe
 ffprobe.exe
+Data/Catalog/safety_registry.json
+Data/Catalog/meu_indice.json
+Data/Catalog/sapinhos_categorizado.json
+Data/Catalog/sapinhos_embeddings.json
+Data/Catalog/sinonimos_mapeados.json
