@@ -11,14 +11,16 @@ namespace SocialMediaAdmin
         private readonly HttpClient _httpClient;
         private readonly ILogger _logger;
         private readonly IConfigurationSection _sapinhoSection;
+        private readonly TrendingLookupService _trendingLookupService;
 
         private string OllamaUrl;
 
-        public GemmaService(IConfiguration configuration, IHttpClientFactory httpClientFactory, ILogger<SocialMediaWorker> logger)
+        public GemmaService(IConfiguration configuration, IHttpClientFactory httpClientFactory, ILogger<SocialMediaWorker> logger, TrendingLookupService trendingLookupService)
         {
             _configuration = configuration;
             _sapinhoSection = _configuration.GetSection("SapinhosPrint");
             _logger = logger;
+            _trendingLookupService = trendingLookupService;
 
             _httpClient = httpClientFactory.CreateClient();
             _httpClient.Timeout = TimeSpan.FromMinutes(2);
@@ -29,8 +31,12 @@ namespace SocialMediaAdmin
         public async Task<string> GerarLegenda(string search, bool isCarousel = false)
         {
             const string defaultLegenda = "Olha que incrível esse modelo! 🐸 Ele faz parte do nosso catálogo técnico e pode ser produzido sob encomenda especialmente para você. Curtiu? Comenta aqui qual outro personagem você gostaria de ver! #sapinhosprint #impressao3d #penapolis";
+            const string exemplosEngajamentoFallback = "naruto, dragon ball, gatos";
 
             if (string.IsNullOrEmpty(search)) return defaultLegenda;
+
+            var exemplosTrend = await _trendingLookupService.ObterExemplosAleatoriosAsync(3);
+            string exemplosEngajamento = exemplosTrend.Count > 0 ? string.Join(", ", exemplosTrend) : exemplosEngajamentoFallback;
 
             var prompt = $@"
     CONTEXTO DE SEGURANÇA E NICHO:
@@ -49,7 +55,7 @@ namespace SocialMediaAdmin
     DIRETRIZES DE COPYWRITING:
     1. GANCHO: Conecte o tema '{search}' ao desejo de personalização.
     2. CONCEITO: Deixe claro que este design está disponível para produção personalizada.
-    3. ENGAJAMENTO: Peça para comentarem outros temas (ex: naruto, dragon ball, gatos).
+    3. ENGAJAMENTO: Peça para comentarem outros temas (ex: {exemplosEngajamento}).
     4. CTA: Chamar na DM para consultar disponibilidade e retirada na região.
     
     RESTRIÇÃO DE HASHTAGS:
