@@ -2,7 +2,7 @@
 
 Lista viva de falhas, riscos e melhorias encontradas em revisão de código no `SocialMediaAdmin`. Não é um changelog — quando algo daqui for corrigido ou reavaliado, atualize a entrada em vez de só apagar (mesma convenção usada no `AUDITORIA.md` do `sapinhos_print_catalog`).
 
-Última revisão: 2026-07-23, após a remoção do TikTok, a migração da seleção de mídia para busca local, e uma leitura cruzada do repositório `sapinhos_print_catalog` (Node) de onde `Data/Catalog/` é copiado.
+Última revisão: 2026-12-08 (itens 1–3 atualizados, item 17 novo; renovação automática do token e modo `Dormindo`). Revisão anterior: 2026-07-23, após a remoção do TikTok, a migração da seleção de mídia para busca local, e uma leitura cruzada do repositório `sapinhos_print_catalog` (Node) de onde `Data/Catalog/` é copiado.
 
 ## 🔴 Críticos
 
@@ -25,6 +25,8 @@ Cenário que dispara: `LocalMediaSearchService.BuscarMidiaLocal` não encontra n
 
 **Sugestão:** trocar o aviso por um `continue`/`return` que pula a postagem daquele horário, igual já é feito no bloco de Feeds (item 2 também precisa de ajuste, ver abaixo).
 
+**Status (2026-12-08): ✅ corrigido** (junto com a ligação `trending`/`upcoming`, 2026-08-28) — sem mídia, o Story agora é pulado com `LogWarning` e o loop segue.
+
 ### 2. Feed sem mídia para o worker inteiro (não só pula o post)
 **[Program.cs:162-166](Program.cs#L162-L166)**
 
@@ -40,12 +42,29 @@ Esse `break` está dentro do `while (!stoppingToken.IsCancellationRequested)` �
 
 **Sugestão:** trocar `break` por `continue` (ou simplesmente não fazer nada e deixar o fluxo pular o resto do bloco), preservando o loop de polling.
 
+**Status (2026-12-08): ✅ corrigido** (2026-08-28) — o `break` foi removido; o Feed sem mídia é pulado com `LogWarning` e o loop de polling continua.
+
 ### 3. Token de longa duração do Instagram sem renovação
 **[Instagram.cs](Instagram.cs)** (arquivo inteiro)
 
 Diferente do antigo `TikTok.cs` (que tinha `RefreshTikTokToken` + `ExpireTime` + checagem periódica no worker), `Instagram.cs` não tem nenhum mecanismo de renovação de token. Tokens de usuário de longa duração da Graph API expiram (tipicamente ~60 dias) e precisam ser trocados por um novo via `GET /oauth/access_token?grant_type=fb_exchange_token...` antes de vencer. Sem isso, todas as publicações começam a falhar silenciosamente (só aparece como erro nos logs) até alguém perceber e gerar um token novo manualmente.
 
 **Sugestão:** implementar renovação periódica (ou, no mínimo, alertar quando `PublishMediaContainer`/`Create*Item` começarem a retornar erro de autenticação consistentemente).
+
+**Status (2026-12-08, 2ª atualização): ✅ corrigido.** O token configurado é de usuário de ~60 dias. O novo `InstagramTokenService` (`BackgroundService`) checa a validade via `/debug_token` a cada 12h e, faltando ≤ 10 dias, renova via `fb_exchange_token` (`InstagramConfig:AppId`/`AppSecret`, lidos ao vivo). O token renovado vai pra `Data/Instagram/instagram_token.json` (git-ignored), nunca pro `appsettings.json`; se o token do `appsettings.json` for trocado manualmente depois, ele volta a valer (o arquivo guarda o hash do token de origem). Se a renovação falhar ou não estender a validade, `LogCritical` com a data-limite pra renovação manual. Continua rodando com `Dormindo = true`.
+
+Histórico — **1ª atualização (2026-12-08): 🟡 parcialmente mitigado — alerta sim, renovação não.** Na prática a falha era pior que "só aparece nos logs": todos os `Create*Item` e o `CreateCarouselContainer` retornavam `""` em resposta não-sucesso **sem logar o corpo**, então um token vencido não deixava rastro nenhum. Agora todas as chamadas à Graph API (criação de container, polling de status, `WaitVideoProcessing`, `media_publish`) passam por `LogErroGraph`, que loga o corpo do erro e, para `code 190` (OAuthException), emite um `LogCritical` próprio ("🔑 TOKEN DO INSTAGRAM INVÁLIDO OU EXPIRADO"). Pendente: verificar no Access Token Debugger da Meta se o token configurado é de Página ("Expires: Never" — nesse caso não há o que renovar) ou de usuário de ~60 dias (aí a renovação via `fb_exchange_token` precisa de `AppId`/`AppSecret` em config e de persistir o token novo, já que `Instagram` lê o token só no construtor).
+
+### 17. Feed com 1 imagem publicava em dobro
+**[Program.cs](Program.cs)** — bloco de Feeds do `SocialMediaWorker.ExecuteAsync`
+
+O bloco tinha dois `if` independentes: `if (midiasStory.Count == 1) PublishFeedImage(...)` e, logo em seguida, `if (IsVideo) PublishReels(...) else PublishFeedImages(...)`. Com 1 mídia, os dois rodavam:
+- `IsVideo: false` → publicava a imagem e depois tentava um carrossel de 1 item (a Graph API exige 2–10 filhos, então falhava — em silêncio, ver item 3).
+- `IsVideo: true` → publicava **um post de imagem e um Reels**, dois posts no mesmo horário.
+
+Também acontecia com feeds de várias imagens em que só 1 candidata passou pelos filtros (NSFW, qualidade, mimetype).
+
+**Status (2026-12-08): ✅ corrigido** — os três formatos viraram `if (IsVideo) / else if (Count == 1) / else`, mutuamente exclusivos.
 
 ## 🟠 Confiabilidade / comportamento
 

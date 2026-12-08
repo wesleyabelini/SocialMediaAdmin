@@ -67,6 +67,7 @@ using IHost host = Host.CreateDefaultBuilder(args)
 
         services.AddHostedService<SocialMediaWorker>();
         services.AddHostedService<TrendingSyncService>();
+        services.AddHostedService<InstagramTokenService>();
     })
     .Build();
 
@@ -127,8 +128,27 @@ public class SocialMediaWorker : BackgroundService
         string ultimoMinutoPostado = "";
         string ultimoMinutoAcordado = "";
 
+        bool estavaDormindo = false;
+
         while (!stoppingToken.IsCancellationRequested)
         {
+            // Lido ao vivo a cada ciclo (appsettings.json tem reloadOnChange), então liga/desliga sem restart.
+            bool dormindo = _configuration.GetValue<bool>("SapinhosPrint:Dormindo");
+
+            if (dormindo != estavaDormindo)
+            {
+                _logger.LogInformation(dormindo
+                    ? "😴 Modo dormindo ATIVADO (SapinhosPrint:Dormindo = true): nenhuma publicação será feita."
+                    : "⏰ Modo dormindo DESATIVADO: publicações retomadas. Horários que passaram durante o sono não são recuperados.");
+                estavaDormindo = dormindo;
+            }
+
+            if (dormindo)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                continue;
+            }
+
             var agora = DateTime.Now;
             var horaAlvoParaAcordar = agora.AddMinutes(10).ToString("HH:mm");
 
@@ -222,12 +242,8 @@ public class SocialMediaWorker : BackgroundService
                                     item.Voice = roteiroVoz;
                                 }
 
-                                if (_instagramService.isActive && midiasStory.Count == 1)
-                                {
-                                    _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando 1 imagem", horaAtual);
-                                    await _instagramService.PublishFeedImage(midiasStory.First());
-                                }
-
+                                // Os três formatos são mutuamente exclusivos: antes, um feed com 1 imagem
+                                // publicava a imagem E caía também no Reels/carrossel (post em dobro).
                                 if (feedAgendado.IsVideo)
                                 {
                                     _logger.LogInformation("⏰ Hora do Reels! ({h})", horaAtual);
@@ -236,6 +252,15 @@ public class SocialMediaWorker : BackgroundService
                                     if (_instagramService.isActive)
                                     {
                                         await _instagramService.PublishReels(videoPath, midiasStory);
+                                    }
+                                }
+                                else if (midiasStory.Count == 1)
+                                {
+                                    _logger.LogInformation("⏰ Hora do Feed! ({h}) - Publicando 1 imagem", horaAtual);
+
+                                    if (_instagramService.isActive)
+                                    {
+                                        await _instagramService.PublishFeedImage(midiasStory.First());
                                     }
                                 }
                                 else

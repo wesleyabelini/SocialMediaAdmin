@@ -1,6 +1,7 @@
 ﻿using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 
 namespace SocialMediaAdmin
@@ -20,6 +21,13 @@ namespace SocialMediaAdmin
         public InstagramConfig _instagramConfig;
         public bool isActive;
 
+        // Token em uso: começa pelo renovado (Data/Instagram/instagram_token.json) se ainda corresponder ao
+        // appsettings, senão pelo do appsettings. Trocado em tempo de execução pelo InstagramTokenService.
+        private string _tokenAtual = "";
+        public string TokenAtual => Volatile.Read(ref _tokenAtual);
+        public string TokenConfigOriginal => _instagramConfig.InstagramToken ?? "";
+        public void AtualizarToken(string novoToken) => Volatile.Write(ref _tokenAtual, novoToken);
+
         public Instagram(IConfiguration configuration, ILogger<SocialMediaWorker> logger, IHttpClientFactory httpClientFactory, VideoProductionService videoProductionService)
         {
             _configuration = configuration;
@@ -32,6 +40,51 @@ namespace SocialMediaAdmin
             _videoProductionService = videoProductionService;
             _instagramConfig = _instagramSection.Get<InstagramConfig>() ?? new InstagramConfig();
             isActive = _instagramConfig != null && !string.IsNullOrEmpty(_instagramConfig.InstagramId) && !string.IsNullOrEmpty(_instagramConfig.InstagramToken);
+            _tokenAtual = InstagramTokenStore.ResolverTokenInicial(_instagramConfig.InstagramToken ?? "", _logger);
+        }
+
+        /// <summary>
+        /// Retorna o "id" de uma resposta de sucesso da Graph API. Em caso de falha, loga o corpo do erro
+        /// (antes descartado em silêncio) e retorna "". Erro de autenticação (code 190 / OAuthException)
+        /// ganha um alerta próprio em nível Critical, pra token expirado não se confundir com falha genérica.
+        /// </summary>
+        private string ExtrairIdOuLogarErro(HttpResponseMessage response, string body, [CallerMemberName] string operacao = "")
+        {
+            if (response.IsSuccessStatusCode)
+            {
+                return JsonDocument.Parse(body).RootElement.GetProperty("id").GetString() ?? "";
+            }
+
+            LogErroGraph(operacao, response, body);
+            return "";
+        }
+
+        private void LogErroGraph(string operacao, HttpResponseMessage response, string body)
+        {
+            int? code = null;
+            string? message = null;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("error", out var error))
+                {
+                    if (error.TryGetProperty("code", out var c) && c.TryGetInt32(out var ci)) code = ci;
+                    if (error.TryGetProperty("message", out var m)) message = m.GetString();
+                }
+            }
+            catch (JsonException)
+            {
+                // Corpo não é JSON (ex.: página de erro de proxy) — cai no log genérico abaixo com o corpo cru.
+            }
+
+            if (code == 190)
+            {
+                _logger.LogCritical("🔑 TOKEN DO INSTAGRAM INVÁLIDO OU EXPIRADO em {op}: {msg}. Gere um novo token, atualize SapinhosPrint:InstagramConfig:InstagramToken e reinicie o serviço.", operacao, message);
+                return;
+            }
+
+            _logger.LogError("❌ Graph API recusou {op}: HTTP {status} (code {code}) - {body}", operacao, (int)response.StatusCode, code, body);
         }
 
         public async Task PublishFeedImages(List<MediaFileInfo> items)
@@ -138,13 +191,13 @@ namespace SocialMediaAdmin
             {
                 { "image_url", imageUrl },
                 { "media_type", "STORIES" },
-                { "access_token", _instagramConfig.InstagramToken }
+                { "access_token", TokenAtual }
             };
 
                 var response = await client.PostAsync($"https://graph.facebook.com/v25.0/{_instagramConfig.InstagramId}/media", new FormUrlEncodedContent(parameters));
                 var result = await response.Content.ReadAsStringAsync();
 
-                return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
+                return ExtrairIdOuLogarErro(response, result);
             }
             catch (Exception ex)
             {
@@ -162,13 +215,13 @@ namespace SocialMediaAdmin
             {
                 { "image_url", url },
                 { "caption", caption },
-                { "access_token", _instagramConfig.InstagramToken }
+                { "access_token", TokenAtual }
             };
 
                 var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_instagramConfig.InstagramId}/media", new FormUrlEncodedContent(parameters));
                 var result = await response.Content.ReadAsStringAsync();
 
-                return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
+                return ExtrairIdOuLogarErro(response, result);
             }
             catch (Exception ex)
             {
@@ -186,13 +239,13 @@ namespace SocialMediaAdmin
             {
                 { "image_url", imageUrl },
                 { "is_carousel_item", "true" },
-                { "access_token", _instagramConfig.InstagramToken }
+                { "access_token", TokenAtual }
             };
 
                 var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_instagramConfig.InstagramId}/media", new FormUrlEncodedContent(parameters));
                 var result = await response.Content.ReadAsStringAsync();
 
-                return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
+                return ExtrairIdOuLogarErro(response, result);
             }
             catch (Exception ex)
             {
@@ -227,13 +280,13 @@ namespace SocialMediaAdmin
                 { "media_type", "REELS" },
                 { "caption", caption },
                 { "share_to_feed", "true" },
-                { "access_token", _instagramConfig.InstagramToken }
+                { "access_token", TokenAtual }
             };
 
                 var response = await instaClient.PostAsync($"https://graph.facebook.com/v20.0/{_instagramConfig.InstagramId}/media", new FormUrlEncodedContent(parameters));
                 var result = await response.Content.ReadAsStringAsync();
 
-                return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
+                return ExtrairIdOuLogarErro(response, result);
             }
             catch (Exception ex)
             {
@@ -247,12 +300,19 @@ namespace SocialMediaAdmin
             try
             {
                 var client = factory.CreateClient("InstagramAPI");
-                string token = _instagramConfig.InstagramToken;
+                string token = TokenAtual;
 
                 for (int i = 0; i < 20; i++) // Tenta por uns 3-5 minutos
                 {
                     var response = await client.GetAsync($"https://graph.facebook.com/v20.0/{containerId}?fields=status_code&access_token={token}");
                     var result = await response.Content.ReadAsStringAsync();
+
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        LogErroGraph("WaitVideoProcessing", response, result);
+                        return false;
+                    }
+
                     var status = JsonDocument.Parse(result).RootElement.GetProperty("status_code").GetString();
 
                     if (status == "FINISHED") return true;
@@ -277,20 +337,20 @@ namespace SocialMediaAdmin
                 { "caption", caption },
                 { "media_type", "CAROUSEL" },
                 { "children", string.Join(",", ids) },
-                { "access_token", _instagramConfig.InstagramToken }
+                { "access_token", TokenAtual }
             };
 
             var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_instagramConfig.InstagramId}/media", new FormUrlEncodedContent(parameters));
             var result = await response.Content.ReadAsStringAsync();
 
-            return response.IsSuccessStatusCode ? JsonDocument.Parse(result).RootElement.GetProperty("id").GetString() : "";
+            return ExtrairIdOuLogarErro(response, result);
         }
 
         public async Task PublishMediaContainer(string creationId, IHttpClientFactory factory)
         {
             var client = factory.CreateClient("InstagramAPI");
             string instagramId = _instagramConfig.InstagramId ?? "";
-            string instagramToken = _instagramConfig.InstagramToken ?? "";
+            string instagramToken = TokenAtual;
 
             _logger.LogInformation("⏳ Iniciando verificação de processamento para o Container: {id}", creationId);
 
@@ -324,6 +384,10 @@ namespace SocialMediaAdmin
                             return;
                         }
                     }
+                    else
+                    {
+                        LogErroGraph("PublishMediaContainer (status)", check, result);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -342,7 +406,7 @@ namespace SocialMediaAdmin
                 var parameters = new Dictionary<string, string>
                 {
                     { "creation_id", creationId },
-                    { "access_token", _instagramConfig.InstagramToken }
+                    { "access_token", TokenAtual }
                 };
 
                 var response = await client.PostAsync($"https://graph.facebook.com/v20.0/{_instagramConfig.InstagramId}/media_publish", new FormUrlEncodedContent(parameters));
@@ -353,7 +417,7 @@ namespace SocialMediaAdmin
                 }
                 else
                 {
-                    _logger.LogError("❌ Falha na publicação: {res}", await response.Content.ReadAsStringAsync());
+                    LogErroGraph("media_publish", response, await response.Content.ReadAsStringAsync());
                 }
             }
             catch (Exception ex)
@@ -367,5 +431,7 @@ namespace SocialMediaAdmin
     {
         public string InstagramId { get; set; } = "";
         public string InstagramToken { get; set; } = "";
+        public string AppId { get; set; } = "";
+        public string AppSecret { get; set; } = "";
     }
 }

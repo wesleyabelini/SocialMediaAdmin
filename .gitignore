@@ -410,3 +410,6 @@ Data/Catalog/meu_indice.json
 Data/Catalog/sapinhos_categorizado.json
 Data/Catalog/sapinhos_embeddings.json
 Data/Catalog/sinonimos_mapeados.json
+
+# Token do Instagram renovado automaticamente (InstagramTokenService) — segredo, nunca versionar
+Data/Instagram/

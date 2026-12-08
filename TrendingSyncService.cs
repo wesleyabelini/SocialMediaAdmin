@@ -12,6 +12,7 @@ namespace SocialMediaAdmin
         private const string Separador = "--------------------------------------------------";
 
         private readonly ILogger<SocialMediaWorker> _logger;
+        private readonly IConfiguration _configuration;
         private readonly TmdbService _tmdbService;
         private readonly JikanService _jikanService;
         private readonly GemmaService _gemmaService;
@@ -25,6 +26,7 @@ namespace SocialMediaAdmin
         public TrendingSyncService(IConfiguration configuration, ILogger<SocialMediaWorker> logger, TmdbService tmdbService, JikanService jikanService, GemmaService gemmaService, CatalogIndexService catalogIndexService, CatalogEmbeddingService catalogEmbeddingService)
         {
             _logger = logger;
+            _configuration = configuration;
             _tmdbService = tmdbService;
             _jikanService = jikanService;
             _gemmaService = gemmaService;
@@ -42,17 +44,25 @@ namespace SocialMediaAdmin
         {
             _logger.LogInformation("--- TrendingSync: Serviço Iniciado (execução diária às {h}) ---", _horarioExecucao);
 
-            // Roda uma vez já no start, independente do horário configurado — ajuda a testar
-            // e garante dados atualizados assim que o serviço é reiniciado (ex: após um deploy).
-            await ExecutarSincronizacao();
-            _ultimaExecucao = DateOnly.FromDateTime(DateTime.Now);
+            bool estavaDormindo = false;
 
             while (!stoppingToken.IsCancellationRequested)
             {
+                // Mesmo interruptor do SocialMediaWorker, lido ao vivo (sem restart).
+                bool dormindo = _configuration.GetValue<bool>("SapinhosPrint:Dormindo");
+
+                if (dormindo != estavaDormindo)
+                {
+                    _logger.LogInformation(dormindo ? "😴 TrendingSync: modo dormindo ativado." : "⏰ TrendingSync: modo dormindo desativado.");
+                    estavaDormindo = dormindo;
+                }
+
                 var agora = DateTime.Now;
                 var hoje = DateOnly.FromDateTime(agora);
 
-                if (agora.TimeOfDay >= _horarioExecucao && _ultimaExecucao != hoje)
+                // _ultimaExecucao == null: roda uma vez já no start (ou ao acordar, se dormiu desde o start),
+                // independente do horário configurado — ajuda a testar e garante dados atualizados após um deploy.
+                if (!dormindo && (_ultimaExecucao == null || (agora.TimeOfDay >= _horarioExecucao && _ultimaExecucao != hoje)))
                 {
                     await ExecutarSincronizacao();
                     _ultimaExecucao = hoje;
